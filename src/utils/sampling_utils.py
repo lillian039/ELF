@@ -223,29 +223,62 @@ def _ode_step(
     return z + (t_next - t) * v_pred, x_pred
 
 
-def _sde_step(
+def _heun_step(
     model, z, t, t_next, x_pred_prev,
     config, cfg_scale, self_cond_cfg_scale,
-    cond_seq, cond_seq_mask, gamma, generator,
+    cond_seq, cond_seq_mask,
 ):
-    """Per-step SDE-style sampler with hybrid (t-and-step) noise scaling.
-
-    t_back = t * (1 - gamma * h), where h = t_next - t. alpha = 1 - gamma*h is the
-    signal-preservation fraction, constant in t. gamma=0 degenerates to a plain ODE step.
-    Uniform-N-step equivalence with old multiplicative gamma_old: gamma_hybrid = gamma_old * N.
-    """
+    """Second-order Heun (improved Euler) step using 2 NFEs."""
     h = float(t_next - t)
-    alpha = max(0.0, min(1.0, 1.0 - gamma * h))
-    t_back = alpha * float(t)
-    if z.is_cuda:
-        eps = torch.randn(z.shape, dtype=z.dtype, device=z.device) * config.denoiser_noise_scale
-    else:
-        eps = torch.randn(z.shape, generator=generator, dtype=z.dtype) * config.denoiser_noise_scale
-    z_back = restore_cond(alpha * z + (1.0 - alpha) * eps, cond_seq, cond_seq_mask)
-    t_batch = torch.full((z.shape[0],), t_back, dtype=z.dtype, device=z.device)
-    v_pred, x_pred = _forward_sample(
-        model=model, z=z_back, t_batch=t_batch, x_pred_prev=x_pred_prev,
+
+    t_batch = torch.full((z.shape[0],), float(t), dtype=z.dtype, device=z.device)
+    v1, x_pred_stage1 = _forward_sample(
+        model=model, z=z, t_batch=t_batch, x_pred_prev=x_pred_prev,
         config=config, cfg_scale=cfg_scale, self_cond_cfg_scale=self_cond_cfg_scale,
         cond_seq=cond_seq, cond_seq_mask=cond_seq_mask,
     )
-    return z_back + (t_next - t_back) * v_pred, x_pred
+    z_pred = restore_cond(z + h * v1, cond_seq, cond_seq_mask)
+    x_pred_stage1 = restore_cond(x_pred_stage1, cond_seq, cond_seq_mask)
+
+    t_next_batch = torch.full(
+        (z.shape[0],), float(t_next), dtype=z.dtype, device=z.device,
+    )
+    v2, x_pred = _forward_sample(
+        model=model, z=z_pred, t_batch=t_next_batch, x_pred_prev=x_pred_stage1,
+        config=config, cfg_scale=cfg_scale, self_cond_cfg_scale=self_cond_cfg_scale,
+        cond_seq=cond_seq, cond_seq_mask=cond_seq_mask,
+    )
+    z_next = z + 0.5 * h * (v1 + v2)
+    return restore_cond(z_next, cond_seq, cond_seq_mask), x_pred
+
+
+def _dpm_solver_2_like_step(
+    model, z, t, t_next, x_pred_prev,
+    config, cfg_scale, self_cond_cfg_scale,
+    cond_seq, cond_seq_mask,
+):
+    """DPM-Solver-2-like exponential midpoint step adapted to ELF (2 NFEs).
+
+    This is not the original image-diffusion DPM-Solver-2 implementation.
+    """
+    t_mid = 0.5 * (float(t) + float(t_next))
+
+    t_batch = torch.full((z.shape[0],), float(t), dtype=z.dtype, device=z.device)
+    _, x0_stage1 = _forward_sample(
+        model=model, z=z, t_batch=t_batch, x_pred_prev=x_pred_prev,
+        config=config, cfg_scale=cfg_scale, self_cond_cfg_scale=self_cond_cfg_scale,
+        cond_seq=cond_seq, cond_seq_mask=cond_seq_mask,
+    )
+    ratio_mid = (1.0 - t_mid) / (1.0 - float(t))
+    z_mid = x0_stage1 + (z - x0_stage1) * ratio_mid
+    z_mid = restore_cond(z_mid, cond_seq, cond_seq_mask)
+
+    t_mid_batch = torch.full((z.shape[0],), t_mid, dtype=z.dtype, device=z.device)
+    _, x0 = _forward_sample(
+        model=model, z=z_mid, t_batch=t_mid_batch, x_pred_prev=x0_stage1,
+        config=config, cfg_scale=cfg_scale, self_cond_cfg_scale=self_cond_cfg_scale,
+        cond_seq=cond_seq, cond_seq_mask=cond_seq_mask,
+    )
+    ratio = (1.0 - float(t_next)) / (1.0 - float(t))
+    z_next = x0 + (z - x0) * ratio
+    return restore_cond(z_next, cond_seq, cond_seq_mask), x0
